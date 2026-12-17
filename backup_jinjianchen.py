@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-微信公众号「金渐成」GitHub Pages 自动备份 & 纯阅读网页生成器（最终定稿版）
-特点：
-  1. 零第三方依赖，适配 GitHub Actions 自动运行
-  2. 兼容微信常规长图文 + 小绿书/图片消息格式 + 中英文验证识别 + 已删/屏蔽识别
-  3. 缓存文件 jinjianchen_cache.json 记录所有抓取状态避免重复抓取；
-     生成的纯阅读网页 index.html **仅展示成功抓到正文的完整文章**（自动过滤已删除/无正文篇目）
-  4. 内置按月分组目录、星标收藏、宋体/黑体切换、阅读进度条、浅色/护眼/夜间主题
+微信公众号「金渐成」GitHub Pages 自动备份 & 纯阅读网页生成器（排版精修版）
+优化内容：
+  1. 彻底清理微信嵌套段落、空段落(&nbsp;/零宽空格)与多余连续空行，消除大段留白（对已有缓存立刻生效，无需重抓）
+  2. 手机端顶部工具栏精简合并主题切换按钮，解决右侧「夜间」溢出和标题顶部裁切问题
+  3. 仅展示有完整正文的文章，支持按月分组、星标收藏、宋体/黑体、字号调节与阅读进度条
 """
 
 import datetime
@@ -82,6 +80,33 @@ def js_unescape(s: str) -> str:
     s = s.replace("\\/", "/")
     s = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s)
     return html.unescape(s).strip()
+
+
+def clean_reading_html(raw_html: str) -> str:
+    """强力清理微信正文中嵌套段落、空段落、&nbsp;、零宽空格和多余换行，彻底消除大块留白。"""
+    if not raw_html:
+        return ""
+    s = raw_html
+    # 去除零宽空格、BOM 和不间断空格占位
+    s = s.replace("\u200b", "").replace("\ufeff", "").replace("\xa0", " ").replace("&nbsp;", " ")
+    # 移除空的 <span> / <strong> / <b> / <em>
+    for _ in range(3):
+        s = re.sub(r"<(span|strong|b|em|i)>\s*</\1>", "", s, flags=re.I)
+    # 展开嵌套的 <p><p>...</p></p>
+    for _ in range(4):
+        s = re.sub(r"<p>\s*<p>", "<p>", s, flags=re.I)
+        s = re.sub(r"</p>\s*</p>", "</p>", s, flags=re.I)
+    # 去除段落开头和结尾多余的 <br>
+    s = re.sub(r"<p>(?:\s|<br\s*/?>)+", "<p>", s, flags=re.I)
+    s = re.sub(r"(?:\s|<br\s*/?>)+</p>", "</p>", s, flags=re.I)
+    # 删除只包含空白、<br> 或空内联标签的空段落
+    for _ in range(3):
+        s = re.sub(r"<p>(?:\s|<br\s*/?>|</?(?:span|strong|b|em|i)>)*</p>", "", s, flags=re.I)
+    # 合并连续多个 <br> 为单个
+    s = re.sub(r"(?:<br\s*/?>\s*){2,}", "<br>", s, flags=re.I)
+    # 去除独立游离的 <br> 夹在 </p> 和 <p> 之间
+    s = re.sub(r"</p>(?:\s|<br\s*/?>)+<p>", "</p><p>", s, flags=re.I)
+    return s.strip()
 
 
 def fetch_album_index(album: dict) -> list:
@@ -213,10 +238,12 @@ class WeChatContentExtractor(HTMLParser):
 
         if tag in self.VOID_TAGS:
             self.html_parts.append(f"<{tag}>")
+        elif tag in ("section", "div"):
+            # 不再把 section/div 强行转成嵌套 p，避免制造多层空段落
+            self.tag_stack.append((tag, ""))
         else:
-            out_tag = "p" if tag in ("section", "div") else tag
-            self.tag_stack.append((tag, out_tag))
-            self.html_parts.append(f"<{out_tag}>")
+            self.tag_stack.append((tag, tag))
+            self.html_parts.append(f"<{tag}>")
 
     def handle_endtag(self, tag):
         tag = tag.lower()
@@ -230,7 +257,8 @@ class WeChatContentExtractor(HTMLParser):
             self.in_content = False
             while self.tag_stack:
                 _, out_tag = self.tag_stack.pop()
-                self.html_parts.append(f"</{out_tag}>")
+                if out_tag:
+                    self.html_parts.append(f"</{out_tag}>")
             return
 
         if self.skip_depth > 0:
@@ -240,8 +268,9 @@ class WeChatContentExtractor(HTMLParser):
 
         if self.tag_stack and self.tag_stack[-1][0] == tag:
             _, out_tag = self.tag_stack.pop()
-            self.html_parts.append(f"</{out_tag}>")
-            if out_tag in ("p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote"):
+            if out_tag:
+                self.html_parts.append(f"</{out_tag}>")
+            if tag in ("p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "section", "div"):
                 self.text_parts.append("\n")
 
     def handle_data(self, data):
@@ -251,11 +280,9 @@ class WeChatContentExtractor(HTMLParser):
         self.text_parts.append(data)
 
     def get_result(self):
-        raw_html = "".join(self.html_parts)
-        raw_html = re.sub(r"<p>\s*(?:<br>\s*)*</p>", "", raw_html)
-        raw_html = re.sub(r"<span>\s*</span>", "", raw_html)
+        raw_html = clean_reading_html("".join(self.html_parts))
         plain_text = re.sub(r"\n{3,}", "\n\n", "".join(self.text_parts)).strip()
-        return raw_html.strip(), plain_text
+        return raw_html, plain_text
 
 
 def extract_image_post_fallback(page_html: str):
@@ -296,7 +323,7 @@ def extract_image_post_fallback(page_html: str):
                 parts_html.append(f"<p>{html.escape(p)}</p>")
 
     if parts_html:
-        return "".join(parts_html), "\n\n".join(parts_text).strip()
+        return clean_reading_html("".join(parts_html)), "\n\n".join(parts_text).strip()
     return "", ""
 
 
@@ -354,7 +381,6 @@ def save_cache(cache: dict):
 
 
 def generate_reader_html(cache: dict):
-    # 仅收录有完整正文的文章，自动过滤已删除/屏蔽/空白篇目
     valid_articles = [
         a for a in cache["articles"].values()
         if a.get("status") == "ok" and (a.get("content_html") or "").strip()
@@ -370,7 +396,8 @@ def generate_reader_html(cache: dict):
             "month": format_month(a.get("date", "")),
             "ts": a.get("create_time", 0),
             "url": a.get("url", ""),
-            "html": a.get("content_html", ""),
+            # 渲染前实时清洗已有缓存中的嵌套空段落和多余空行
+            "html": clean_reading_html(a.get("content_html", "")),
             "snippet": (a.get("plain_text", "")[:220].replace("\n", " ")),
         }
         for a in valid_articles
@@ -392,7 +419,7 @@ def generate_reader_html(cache: dict):
     --bg: #ffffff; --sidebar-bg: #f7f7f8; --surface: #ffffff;
     --card-hover: #eceef1; --card-active: #e6eefc; --text: #1c1e21;
     --muted: #6b7280; --border: #e5e7eb; --accent: #2563eb; --star: #f59e0b;
-    --font-size: 17px; --line-height: 1.9;
+    --font-size: 17px; --line-height: 1.78;
     --reader-font: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   }}
   [data-theme="sepia"] {{
@@ -411,15 +438,16 @@ def generate_reader_html(cache: dict):
   * {{ box-sizing: border-box; }}
   body {{
     margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-    background: var(--bg); color: var(--text); display: flex; height: 100vh; overflow: hidden;
+    background: var(--bg); color: var(--text); display: flex; height: 100dvh; overflow: hidden;
   }}
   .sidebar {{
     width: 330px; min-width: 280px; background: var(--sidebar-bg);
     border-right: 1px solid var(--border); display: flex; flex-direction: column;
     transition: transform 0.22s ease, margin-left 0.22s ease; z-index: 30;
+    padding-top: env(safe-area-inset-top);
   }}
   .sidebar.collapsed {{ margin-left: -330px; }}
-  .sidebar-header {{ padding: 16px 14px 12px; border-bottom: 1px solid var(--border); }}
+  .sidebar-header {{ padding: 14px 14px 12px; border-bottom: 1px solid var(--border); }}
   .brand-row {{ display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; }}
   .brand {{ font-size: 18px; font-weight: 700; }}
   .progress-pill {{ font-size: 11px; color: var(--muted); background: var(--bg); border: 1px solid var(--border); padding: 2px 8px; border-radius: 999px; }}
@@ -428,7 +456,7 @@ def generate_reader_html(cache: dict):
   .filter-row {{ display: flex; gap: 6px; margin-top: 9px; flex-wrap: wrap; }}
   .chip {{ border: 1px solid var(--border); background: var(--surface); color: var(--muted); padding: 4px 10px; border-radius: 999px; font-size: 12px; cursor: pointer; }}
   .chip.active {{ background: var(--accent); color: #fff; border-color: var(--accent); }}
-  .toc-list {{ flex: 1; overflow-y: auto; padding: 6px 8px 24px; -webkit-overflow-scrolling: touch; }}
+  .toc-list {{ flex: 1; overflow-y: auto; padding: 6px 8px 28px; -webkit-overflow-scrolling: touch; }}
   .month-header {{ position: sticky; top: 0; background: var(--sidebar-bg); color: var(--muted); font-size: 12px; font-weight: 600; padding: 8px 8px 4px; z-index: 2; }}
   .toc-item {{ padding: 10px 11px; border-radius: 8px; cursor: pointer; margin-bottom: 3px; }}
   .toc-item:hover {{ background: var(--card-hover); }}
@@ -437,27 +465,57 @@ def generate_reader_html(cache: dict):
   .toc-title {{ font-size: 14px; font-weight: 500; line-height: 1.45; margin-bottom: 4px; display: flex; justify-content: space-between; gap: 6px; }}
   .toc-sub {{ font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; }}
   .star-badge {{ color: var(--star); font-size: 13px; flex-shrink: 0; }}
-  .main {{ flex: 1; display: flex; flex-direction: column; min-width: 0; }}
+  .main {{ flex: 1; display: flex; flex-direction: column; min-width: 0; padding-top: env(safe-area-inset-top); }}
   .read-progress {{ height: 2.5px; background: var(--accent); width: 0%; flex-shrink: 0; }}
-  .topbar {{ height: 50px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; padding: 0 14px; gap: 8px; flex-shrink: 0; background: var(--bg); }}
+  .topbar {{
+    min-height: 48px; border-bottom: 1px solid var(--border); display: flex;
+    align-items: center; justify-content: space-between; padding: 6px 12px; gap: 6px;
+    flex-shrink: 0; background: var(--bg);
+  }}
   .topbar-group {{ display: flex; align-items: center; gap: 6px; }}
-  .btn {{ border: 1px solid var(--border); background: transparent; color: var(--text); padding: 5px 9px; border-radius: 6px; font-size: 13px; cursor: pointer; white-space: nowrap; }}
+  .btn {{
+    border: 1px solid var(--border); background: transparent; color: var(--text);
+    padding: 5px 9px; border-radius: 6px; font-size: 13px; cursor: pointer; white-space: nowrap;
+  }}
   .btn.starred {{ color: var(--star); border-color: var(--star); }}
-  .reader-scroll {{ flex: 1; overflow-y: auto; padding: 36px 22px 90px; -webkit-overflow-scrolling: touch; }}
+  .reader-scroll {{
+    flex: 1; overflow-y: auto; padding: 24px 18px 80px; -webkit-overflow-scrolling: touch;
+  }}
   .article-wrap {{ max-width: 680px; margin: 0 auto; }}
-  .article-title {{ font-family: var(--reader-font); font-size: 27px; line-height: 1.38; margin: 0 0 12px 0; font-weight: 700; }}
-  .article-meta {{ font-size: 13px; color: var(--muted); margin-bottom: 28px; padding-bottom: 14px; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 14px; }}
+  .article-title {{
+    font-family: var(--reader-font); font-size: 25px; line-height: 1.38;
+    margin: 4px 0 10px 0; font-weight: 700;
+  }}
+  .article-meta {{
+    font-size: 13px; color: var(--muted); margin-bottom: 20px; padding-bottom: 12px;
+    border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 10px 14px;
+  }}
   .article-meta a {{ color: var(--accent); text-decoration: none; }}
-  .article-body {{ font-family: var(--reader-font); font-size: var(--font-size); line-height: var(--line-height); letter-spacing: 0.025em; word-break: break-word; }}
-  .article-body p {{ margin: 0 0 1.25em 0; }}
-  .article-body blockquote {{ margin: 1.4em 0; padding: 12px 16px; border-left: 3px solid var(--accent); background: var(--sidebar-bg); color: var(--muted); border-radius: 0 6px 6px 0; }}
-  .article-body img {{ max-width: 100%; height: auto; border-radius: 8px; margin: 14px auto; display: block; }}
-  .nav-footer {{ margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--border); display: flex; justify-content: space-between; gap: 12px; }}
+  .article-body {{
+    font-family: var(--reader-font); font-size: var(--font-size); line-height: var(--line-height);
+    letter-spacing: 0.02em; word-break: break-word;
+  }}
+  /* 紧凑舒适的段落间距，消除多余空隙 */
+  .article-body p {{ margin: 0 0 0.85em 0; }}
+  .article-body p:empty {{ display: none; }}
+  .article-body br + br {{ display: none; }}
+  .article-body h1, .article-body h2, .article-body h3 {{ margin: 1.3em 0 0.5em; line-height: 1.4; }}
+  .article-body blockquote {{
+    margin: 1em 0; padding: 10px 14px; border-left: 3px solid var(--accent);
+    background: var(--sidebar-bg); color: var(--muted); border-radius: 0 6px 6px 0;
+  }}
+  .article-body img {{ max-width: 100%; height: auto; border-radius: 8px; margin: 12px auto; display: block; }}
+  .nav-footer {{
+    margin-top: 36px; padding-top: 16px; border-top: 1px solid var(--border);
+    display: flex; justify-content: space-between; gap: 12px;
+  }}
   .backdrop {{ display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.35); z-index: 25; }}
   .backdrop.show {{ display: block; }}
   @media (max-width: 768px) {{
-    .sidebar {{ position: fixed; top: 0; left: 0; height: 100vh; width: 84vw; max-width: 330px; box-shadow: 2px 0 20px rgba(0,0,0,0.22); }}
+    .sidebar {{ position: fixed; top: 0; left: 0; height: 100dvh; width: 84vw; max-width: 330px; box-shadow: 2px 0 20px rgba(0,0,0,0.22); }}
     .sidebar.collapsed {{ margin-left: 0; transform: translateX(-105%); }}
+    .reader-scroll {{ padding: 20px 16px 76px; }}
+    .article-title {{ font-size: 23px; }}
   }}
 </style>
 </head>
@@ -491,9 +549,7 @@ def generate_reader_html(cache: dict):
         <button class="btn" id="fontFamilyBtn">宋体</button>
         <button class="btn" id="fontDec">A-</button>
         <button class="btn" id="fontInc">A+</button>
-        <button class="btn" data-set-theme="light">浅色</button>
-        <button class="btn" data-set-theme="sepia">护眼</button>
-        <button class="btn" data-set-theme="dark">夜间</button>
+        <button class="btn" id="themeCycleBtn">护眼</button>
       </div>
     </header>
     <div class="reader-scroll" id="readerScroll">
@@ -504,15 +560,28 @@ def generate_reader_html(cache: dict):
 const ARTICLES = {json_data};
 const READ_KEY = "jinjianchen_read_ids_v1", STAR_KEY = "jinjianchen_star_ids_v1", LAST_KEY = "jinjianchen_last_id_v1";
 const THEME_KEY = "jinjianchen_theme_v1", FONT_KEY = "jinjianchen_font_v1", FAMILY_KEY = "jinjianchen_family_v1";
+const THEMES = [
+  {{ id: "sepia", label: "护眼" }},
+  {{ id: "light", label: "浅色" }},
+  {{ id: "dark",  label: "夜间" }}
+];
+
 let readSet = new Set(JSON.parse(localStorage.getItem(READ_KEY) || "[]"));
 let starSet = new Set(JSON.parse(localStorage.getItem(STAR_KEY) || "[]"));
 let filterMode = "all", sortDesc = true, searchQuery = "", filteredList = [];
 let fontSize = parseInt(localStorage.getItem(FONT_KEY) || "17", 10);
 let isSerif = localStorage.getItem(FAMILY_KEY) === "serif";
+let themeIdx = Math.max(0, THEMES.findIndex(t => t.id === (localStorage.getItem(THEME_KEY) || "sepia")));
 let currentId = localStorage.getItem(LAST_KEY) || (ARTICLES[0] ? ARTICLES[0].id : null);
 if (currentId && !ARTICLES.some(x => x.id === currentId)) currentId = ARTICLES[0] ? ARTICLES[0].id : null;
 
-document.body.setAttribute("data-theme", localStorage.getItem(THEME_KEY) || "sepia");
+function applyTheme() {{
+  const t = THEMES[themeIdx];
+  document.body.setAttribute("data-theme", t.id);
+  document.getElementById("themeCycleBtn").textContent = t.label;
+  localStorage.setItem(THEME_KEY, t.id);
+}}
+applyTheme();
 document.body.setAttribute("data-font", isSerif ? "serif" : "sans");
 document.getElementById("fontFamilyBtn").textContent = isSerif ? "黑体" : "宋体";
 document.documentElement.style.setProperty("--font-size", fontSize + "px");
@@ -578,7 +647,7 @@ document.getElementById("starBtn").addEventListener("click", () => {{ if (!curre
 document.getElementById("fontFamilyBtn").addEventListener("click", e => {{ isSerif = !isSerif; localStorage.setItem(FAMILY_KEY, isSerif ? "serif" : "sans"); document.body.setAttribute("data-font", isSerif ? "serif" : "sans"); e.target.textContent = isSerif ? "黑体" : "宋体"; }});
 document.getElementById("fontDec").addEventListener("click", () => {{ fontSize = Math.max(14, fontSize - 1); localStorage.setItem(FONT_KEY, String(fontSize)); document.documentElement.style.setProperty("--font-size", fontSize + "px"); }});
 document.getElementById("fontInc").addEventListener("click", () => {{ fontSize = Math.min(24, fontSize + 1); localStorage.setItem(FONT_KEY, String(fontSize)); document.documentElement.style.setProperty("--font-size", fontSize + "px"); }});
-document.querySelectorAll("[data-set-theme]").forEach(btn => btn.addEventListener("click", () => {{ localStorage.setItem(THEME_KEY, btn.dataset.setTheme); document.body.setAttribute("data-theme", btn.dataset.setTheme); }}));
+document.getElementById("themeCycleBtn").addEventListener("click", () => {{ themeIdx = (themeIdx + 1) % THEMES.length; applyTheme(); }});
 document.getElementById("readerScroll").addEventListener("scroll", e => {{ const el = e.target, max = el.scrollHeight - el.clientHeight; document.getElementById("readProgress").style.width = (max > 0 ? Math.min(100, (el.scrollTop / max) * 100) : 0) + "%"; }});
 document.addEventListener("keydown", e => {{ if (document.activeElement.tagName === "INPUT") return; if (e.key === "ArrowLeft") stepArticle(-1); if (e.key === "ArrowRight") stepArticle(1); }});
 applyFilter(); if (currentId) openArticle(currentId);
