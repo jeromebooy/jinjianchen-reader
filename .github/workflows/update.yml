@@ -2,7 +2,7 @@ name: Update Jinjianchen Reader
 
 on:
   schedule:
-    - cron: '0 1 * * *'
+    - cron: '0 1,13 * * *'
   workflow_dispatch:
     inputs:
       max_articles:
@@ -12,9 +12,18 @@ on:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
 
 jobs:
-  update:
+  build_and_deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -30,7 +39,7 @@ jobs:
           MAX_ARTICLES_PER_RUN: ${{ github.event.inputs.max_articles || '30' }}
         run: python3 backup_jinjianchen.py
 
-      - name: Commit and push updates
+      - name: Commit and push updated cache and page
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -41,3 +50,20 @@ jobs:
             git commit -m "chore: update Jinjianchen articles and reader page"
             git push
           fi
+
+      - name: Prepare Pages artifact
+        run: |
+          mkdir -p _site
+          cp index.html _site/index.html
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: '_site'
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
