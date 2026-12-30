@@ -117,31 +117,145 @@ def js_unescape(s: str) -> str:
     return html.unescape(s).strip()
 
 
+_READING_INLINE_TAGS = {"strong", "b", "em", "i", "code"}
+_READING_BLOCK_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "ul", "ol", "li", "pre"}
+_SECTION_DIVIDER_RE = re.compile(r"^(?:[\.。…·•\-—~～\*]{2,}|\.\s*\.\s*\.|…\s*…)(?:\s*[\.。…·•\-—~～\*]+)*$")
+
+
+class ReadingHTMLNormalizer(HTMLParser):
+    """将微信各类编辑器混杂的 <span>/<br>/<p>/<img> 统一规整为干净一致的 <p> 段落结构。"""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.blocks = []
+        self.block_stack = []
+        self.inline_stack = []
+        self.para_parts = []
+        self.para_has_text = False
+
+    def _reopen_inlines(self):
+        for tag in self.inline_stack:
+            self.para_parts.append(f"<{tag}>")
+
+    def flush_para(self):
+        if self.para_has_text:
+            for tag in reversed(self.inline_stack):
+                self.para_parts.append(f"</{tag}>")
+            inner = "".join(self.para_parts)
+            for _ in range(3):
+                inner = re.sub(r"<(strong|b|em|i|code)>\s*</\1>", "", inner, flags=re.I)
+            inner = inner.strip()
+            plain = html.unescape(re.sub(r"<[^>]+>", "", inner)).strip()
+            if plain:
+                if _SECTION_DIVIDER_RE.match(plain):
+                    self.blocks.append(f'<p class="section-divider">{inner}</p>')
+                else:
+                    self.blocks.append(f"<p>{inner}</p>")
+        self.para_parts = []
+        self.para_has_text = False
+        self._reopen_inlines()
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        attr_dict = dict(attrs)
+        if tag == "img":
+            src = attr_dict.get("src") or attr_dict.get("data-src") or ""
+            if src and not src.startswith("data:"):
+                safe_src = html.escape(src, quote=True)
+                img_html = (
+                    f'<img src="{safe_src}" referrerpolicy="no-referrer" loading="lazy" alt="文章插图">'
+                )
+                if self.block_stack:
+                    self.blocks.append(img_html)
+                else:
+                    self.flush_para()
+                    self.blocks.append(f'<p class="img-wrap">{img_html}</p>')
+            return
+        if tag == "hr":
+            if not self.block_stack:
+                self.flush_para()
+            self.blocks.append("<hr>")
+            return
+        if tag in ("p", "br"):
+            if not self.block_stack:
+                self.flush_para()
+            elif tag == "br" and self.block_stack[-1] != "pre":
+                if not self.blocks or self.blocks[-1] != "<br>":
+                    self.blocks.append("<br>")
+            return
+        if tag in _READING_BLOCK_TAGS:
+            if not self.block_stack:
+                self.flush_para()
+                self.inline_stack.clear()
+                self.para_parts = []
+            self.block_stack.append(tag)
+            self.blocks.append(f"<{tag}>")
+            return
+        if tag in _READING_INLINE_TAGS:
+            if self.block_stack:
+                self.blocks.append(f"<{tag}>")
+            else:
+                self.inline_stack.append(tag)
+                self.para_parts.append(f"<{tag}>")
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag == "p":
+            if not self.block_stack:
+                self.flush_para()
+            return
+        if tag in _READING_BLOCK_TAGS:
+            if tag in self.block_stack:
+                while self.block_stack:
+                    top = self.block_stack.pop()
+                    if self.blocks and self.blocks[-1] == "<br>":
+                        self.blocks.pop()
+                    self.blocks.append(f"</{top}>")
+                    if top == tag:
+                        break
+            return
+        if tag in _READING_INLINE_TAGS:
+            if self.block_stack:
+                self.blocks.append(f"</{tag}>")
+            elif tag in self.inline_stack:
+                while self.inline_stack:
+                    top = self.inline_stack.pop()
+                    self.para_parts.append(f"</{top}>")
+                    if top == tag:
+                        break
+
+    def handle_data(self, data):
+        if not data:
+            return
+        cleaned = data.replace("\u200b", "").replace("\ufeff", "").replace("\xa0", " ")
+        if self.block_stack:
+            if "pre" in self.block_stack:
+                self.blocks.append(html.escape(cleaned))
+            else:
+                self.blocks.append(html.escape(re.sub(r"[ \t\r\n]+", " ", cleaned)))
+            return
+        cleaned = re.sub(r"[ \t\r\n]+", " ", cleaned)
+        if not self.para_has_text:
+            cleaned = cleaned.lstrip()
+        if not cleaned:
+            return
+        if cleaned.strip():
+            self.para_has_text = True
+        self.para_parts.append(html.escape(cleaned))
+
+    def get_result(self) -> str:
+        self.flush_para()
+        return "".join(self.blocks)
+
+
 def clean_reading_html(raw_html: str) -> str:
-    """强力清理微信正文中嵌套段落、空段落、&nbsp;、零宽空格和多余换行，彻底消除大块留白。"""
+    """将微信正文统一规整为干净一致的 <p> 段落结构，消除无段距、空段落、&nbsp;、零宽空格和多余空行。"""
     if not raw_html:
         return ""
-    s = raw_html
-    # 去除零宽空格、BOM 和不间断空格占位
-    s = s.replace("\u200b", "").replace("\ufeff", "").replace("\xa0", " ").replace("&nbsp;", " ")
-    # 移除空的 <span> / <strong> / <b> / <em>
-    for _ in range(3):
-        s = re.sub(r"<(span|strong|b|em|i)>\s*</\1>", "", s, flags=re.I)
-    # 展开嵌套的 <p><p>...</p></p>
-    for _ in range(4):
-        s = re.sub(r"<p>\s*<p>", "<p>", s, flags=re.I)
-        s = re.sub(r"</p>\s*</p>", "</p>", s, flags=re.I)
-    # 去除段落开头和结尾多余的 <br>
-    s = re.sub(r"<p>(?:\s|<br\s*/?>)+", "<p>", s, flags=re.I)
-    s = re.sub(r"(?:\s|<br\s*/?>)+</p>", "</p>", s, flags=re.I)
-    # 删除只包含空白、<br> 或空内联标签的空段落
-    for _ in range(3):
-        s = re.sub(r"<p>(?:\s|<br\s*/?>|</?(?:span|strong|b|em|i)>)*</p>", "", s, flags=re.I)
-    # 合并连续多个 <br> 为单个
-    s = re.sub(r"(?:<br\s*/?>\s*){2,}", "<br>", s, flags=re.I)
-    # 去除独立游离的 <br> 夹在 </p> 和 <p> 之间
-    s = re.sub(r"</p>(?:\s|<br\s*/?>)+<p>", "</p><p>", s, flags=re.I)
-    return s.strip()
+    normalizer = ReadingHTMLNormalizer()
+    normalizer.feed(raw_html)
+    normalizer.close()
+    return normalizer.get_result().strip()
 
 
 def fetch_album_index(
@@ -299,8 +413,8 @@ class WeChatContentExtractor(HTMLParser):
 
         if tag in self.VOID_TAGS:
             self.html_parts.append(f"<{tag}>")
-        elif tag in ("section", "div"):
-            # 不再把 section/div 强行转成嵌套 p，避免制造多层空段落
+        elif tag in ("section", "div", "span"):
+            # section/div/span 不直接输出空壳标签；section/div 结束时补 <br>，交由 clean_reading_html 统一转成 <p>
             self.tag_stack.append((tag, ""))
         else:
             self.tag_stack.append((tag, tag))
@@ -331,6 +445,8 @@ class WeChatContentExtractor(HTMLParser):
             _, out_tag = self.tag_stack.pop()
             if out_tag:
                 self.html_parts.append(f"</{out_tag}>")
+            elif tag in ("section", "div"):
+                self.html_parts.append("<br>")
             if tag in ("p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "section", "div"):
                 self.text_parts.append("\n")
 
@@ -573,7 +689,7 @@ def generate_reader_html(sources_manifest: list) -> bool:
     --muted: #6b7280; --border: #e5e7eb; --accent: #2563eb; --star: #f59e0b;
     --tab-track: #eaedf2; --tab-active-bg: #ffffff; --tab-shadow: 0 1px 3px rgba(0,0,0,0.08);
     --main-soft: rgba(37, 99, 235, 0.10); --alt-accent: #0f766e; --alt-soft: rgba(15, 118, 110, 0.11);
-    --font-size: 17px; --line-height: 1.78;
+    --font-size: 17px; --line-height: 1.82;
     --reader-font: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   }}
   [data-theme="sepia"] {{
@@ -650,12 +766,12 @@ def generate_reader_html(sources_manifest: list) -> bool:
   .toc-sub {{ font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 6px; }}
   .toc-meta-right {{ display: flex; align-items: center; gap: 5px; min-width: 0; }}
   .toc-source-pill {{ font-size: 10px; padding: 1px 5px; border-radius: 4px; font-weight: 600; flex-shrink: 0; }}
-  .toc-source-pill.main {{ background: var(--main-soft); color: var(--accent); }}
-  .toc-source-pill.alt {{ background: var(--alt-soft); color: var(--alt-accent); }}
+  .toc-source-pill.is-main {{ background: var(--main-soft); color: var(--accent); }}
+  .toc-source-pill.is-alt {{ background: var(--alt-soft); color: var(--alt-accent); }}
   .toc-state {{ padding: 24px 16px; color: var(--muted); font-size: 13px; text-align: center; line-height: 1.6; }}
   .toc-state .btn {{ margin-top: 10px; }}
   .star-badge {{ color: var(--star); font-size: 13px; flex-shrink: 0; }}
-  .main {{ flex: 1; display: flex; flex-direction: column; min-width: 0; padding-top: env(safe-area-inset-top); }}
+  main.main {{ flex: 1; display: flex; flex-direction: column; min-width: 0; padding-top: env(safe-area-inset-top); }}
   .read-progress {{ height: 2.5px; background: var(--accent); width: 0%; flex-shrink: 0; }}
   .topbar {{
     min-height: 48px; border-bottom: 1px solid var(--border); display: flex;
@@ -682,25 +798,32 @@ def generate_reader_html(sources_manifest: list) -> bool:
   }}
   .source-badge {{
     font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
-    white-space: nowrap; flex-shrink: 0;
+    white-space: nowrap; flex: 0 0 auto; display: inline-flex; align-items: center;
   }}
-  .source-badge.main {{ background: var(--main-soft); color: var(--accent); }}
-  .source-badge.alt {{ background: var(--alt-soft); color: var(--alt-accent); }}
+  .source-badge.is-main {{ background: var(--main-soft); color: var(--accent); }}
+  .source-badge.is-alt {{ background: var(--alt-soft); color: var(--alt-accent); }}
   .article-meta a {{ color: var(--accent); text-decoration: none; }}
   .article-body {{
     font-family: var(--reader-font); font-size: var(--font-size); line-height: var(--line-height);
-    letter-spacing: 0.02em; word-break: break-word;
+    letter-spacing: 0.02em; word-break: break-word; overflow-wrap: anywhere;
   }}
-  /* 紧凑舒适的段落间距，消除多余空隙 */
-  .article-body p {{ margin: 0 0 0.85em 0; }}
+  /* 全站统一的舒适段间距与版式节奏 */
+  .article-body p {{ margin: 0 0 1.05em 0; }}
+  .article-body p:last-child {{ margin-bottom: 0; }}
   .article-body p:empty {{ display: none; }}
+  .article-body p.section-divider {{
+    text-align: center; color: var(--muted); letter-spacing: 0.35em;
+    margin: 1.6em 0; opacity: 0.78; user-select: none;
+  }}
+  .article-body p.img-wrap {{ margin: 1.3em 0; text-align: center; }}
+  .article-body strong, .article-body b {{ font-weight: 600; }}
   .article-body br + br {{ display: none; }}
-  .article-body h1, .article-body h2, .article-body h3 {{ margin: 1.3em 0 0.5em; line-height: 1.4; }}
+  .article-body h1, .article-body h2, .article-body h3 {{ margin: 1.4em 0 0.6em; line-height: 1.4; }}
   .article-body blockquote {{
-    margin: 1em 0; padding: 10px 14px; border-left: 3px solid var(--accent);
+    margin: 1.1em 0; padding: 10px 14px; border-left: 3px solid var(--accent);
     background: var(--sidebar-bg); color: var(--muted); border-radius: 0 6px 6px 0;
   }}
-  .article-body img {{ max-width: 100%; height: auto; border-radius: 8px; margin: 12px auto; display: block; }}
+  .article-body img {{ max-width: 100%; height: auto; border-radius: 8px; margin: 0 auto; display: block; }}
   .nav-footer {{
     margin-top: 36px; padding-top: 16px; border-top: 1px solid var(--border);
     display: flex; justify-content: space-between; gap: 12px;
@@ -946,7 +1069,7 @@ function renderTOC(resetTocScroll) {{
     const star = starSet.has(a.id) ? '<span class="star-badge">★</span>' : "";
     const srcMeta = SOURCE_MAP[a.sourceId] || SOURCE_MAP[activeSourceId];
     const sourcePill = crossSearch
-      ? `<span class="toc-source-pill ${{a.sourceId === "alt" ? "alt" : "main"}}">${{escapeHtml(srcMeta.badge)}}</span>`
+      ? `<span class="toc-source-pill ${{a.sourceId === "alt" ? "is-alt" : "is-main"}}">${{escapeHtml(srcMeta.badge)}}</span>`
       : "";
     htmlOut += `<div class="toc-item ${{active}} ${{read}}" data-id="${{escapeHtml(a.id)}}">
       <div class="toc-title"><span class="toc-title-text">${{escapeHtml(a.title)}}</span>${{star}}</div>
@@ -969,7 +1092,7 @@ function openArticle(id) {{
   localStorage.setItem(READ_KEY, JSON.stringify([...readSet]));
   updateStarBtn();
   const srcMeta = SOURCE_MAP[a.sourceId] || SOURCE_MAP[activeSourceId];
-  const badgeCls = a.sourceId === "alt" ? "alt" : "main";
+  const badgeCls = a.sourceId === "alt" ? "is-alt" : "is-main";
   document.getElementById("articleContainer").innerHTML = `
     <h1 class="article-title">${{escapeHtml(a.title)}}</h1>
     <div class="article-meta">

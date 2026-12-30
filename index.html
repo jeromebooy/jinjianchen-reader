@@ -13,7 +13,7 @@
     --muted: #6b7280; --border: #e5e7eb; --accent: #2563eb; --star: #f59e0b;
     --tab-track: #eaedf2; --tab-active-bg: #ffffff; --tab-shadow: 0 1px 3px rgba(0,0,0,0.08);
     --main-soft: rgba(37, 99, 235, 0.10); --alt-accent: #0f766e; --alt-soft: rgba(15, 118, 110, 0.11);
-    --font-size: 17px; --line-height: 1.78;
+    --font-size: 17px; --line-height: 1.82;
     --reader-font: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   }
   [data-theme="sepia"] {
@@ -90,12 +90,12 @@
   .toc-sub { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 6px; }
   .toc-meta-right { display: flex; align-items: center; gap: 5px; min-width: 0; }
   .toc-source-pill { font-size: 10px; padding: 1px 5px; border-radius: 4px; font-weight: 600; flex-shrink: 0; }
-  .toc-source-pill.main { background: var(--main-soft); color: var(--accent); }
-  .toc-source-pill.alt { background: var(--alt-soft); color: var(--alt-accent); }
+  .toc-source-pill.is-main { background: var(--main-soft); color: var(--accent); }
+  .toc-source-pill.is-alt { background: var(--alt-soft); color: var(--alt-accent); }
   .toc-state { padding: 24px 16px; color: var(--muted); font-size: 13px; text-align: center; line-height: 1.6; }
   .toc-state .btn { margin-top: 10px; }
   .star-badge { color: var(--star); font-size: 13px; flex-shrink: 0; }
-  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; padding-top: env(safe-area-inset-top); }
+  main.main { flex: 1; display: flex; flex-direction: column; min-width: 0; padding-top: env(safe-area-inset-top); }
   .read-progress { height: 2.5px; background: var(--accent); width: 0%; flex-shrink: 0; }
   .topbar {
     min-height: 48px; border-bottom: 1px solid var(--border); display: flex;
@@ -122,25 +122,32 @@
   }
   .source-badge {
     font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
-    white-space: nowrap; flex-shrink: 0;
+    white-space: nowrap; flex: 0 0 auto; display: inline-flex; align-items: center;
   }
-  .source-badge.main { background: var(--main-soft); color: var(--accent); }
-  .source-badge.alt { background: var(--alt-soft); color: var(--alt-accent); }
+  .source-badge.is-main { background: var(--main-soft); color: var(--accent); }
+  .source-badge.is-alt { background: var(--alt-soft); color: var(--alt-accent); }
   .article-meta a { color: var(--accent); text-decoration: none; }
   .article-body {
     font-family: var(--reader-font); font-size: var(--font-size); line-height: var(--line-height);
-    letter-spacing: 0.02em; word-break: break-word;
+    letter-spacing: 0.02em; word-break: break-word; overflow-wrap: anywhere;
   }
-  /* 紧凑舒适的段落间距，消除多余空隙 */
-  .article-body p { margin: 0 0 0.85em 0; }
+  /* 全站统一的舒适段间距与版式节奏 */
+  .article-body p { margin: 0 0 1.05em 0; }
+  .article-body p:last-child { margin-bottom: 0; }
   .article-body p:empty { display: none; }
+  .article-body p.section-divider {
+    text-align: center; color: var(--muted); letter-spacing: 0.35em;
+    margin: 1.6em 0; opacity: 0.78; user-select: none;
+  }
+  .article-body p.img-wrap { margin: 1.3em 0; text-align: center; }
+  .article-body strong, .article-body b { font-weight: 600; }
   .article-body br + br { display: none; }
-  .article-body h1, .article-body h2, .article-body h3 { margin: 1.3em 0 0.5em; line-height: 1.4; }
+  .article-body h1, .article-body h2, .article-body h3 { margin: 1.4em 0 0.6em; line-height: 1.4; }
   .article-body blockquote {
-    margin: 1em 0; padding: 10px 14px; border-left: 3px solid var(--accent);
+    margin: 1.1em 0; padding: 10px 14px; border-left: 3px solid var(--accent);
     background: var(--sidebar-bg); color: var(--muted); border-radius: 0 6px 6px 0;
   }
-  .article-body img { max-width: 100%; height: auto; border-radius: 8px; margin: 12px auto; display: block; }
+  .article-body img { max-width: 100%; height: auto; border-radius: 8px; margin: 0 auto; display: block; }
   .nav-footer {
     margin-top: 36px; padding-top: 16px; border-top: 1px solid var(--border);
     display: flex; justify-content: space-between; gap: 12px;
@@ -167,7 +174,7 @@
         <button class="source-tab active" type="button" role="tab" aria-selected="true" data-source="main"><span class="source-tab-name">金渐成</span><span class="source-tab-tag">主号</span><span class="source-tab-count">118</span></button>
         <button class="source-tab" type="button" role="tab" aria-selected="false" data-source="alt"><span class="source-tab-name">天机奇谈</span><span class="source-tab-tag">小号</span><span class="source-tab-count">17</span></button>
       </div>
-      <div class="meta-line" id="metaLine">主号「金渐成」· 共 118 篇 · 更新于 2026-12-30 11:54</div>
+      <div class="meta-line" id="metaLine">主号「金渐成」· 共 118 篇 · 更新于 2026-12-30 12:17</div>
       <input id="searchInput" class="search-input" type="search" placeholder="在「金渐成」中搜索标题或正文..." />
       <div class="filter-row">
         <button class="chip active" data-filter="all">全部</button>
@@ -198,7 +205,7 @@
     </div>
   </main>
 <script>
-const SOURCES = [{"id": "main", "account": "金渐成", "tabLabel": "金渐成", "badge": "主号", "dataUrl": "data/main.json", "count": 118, "updatedAt": "2026-12-30 11:54", "hash": "aa9a5c6afb"}, {"id": "alt", "account": "天机奇谈", "tabLabel": "天机奇谈", "badge": "小号", "dataUrl": "data/alt.json", "count": 17, "updatedAt": "2026-12-30 11:56", "hash": "df16f38568"}];
+const SOURCES = [{"id": "main", "account": "金渐成", "tabLabel": "金渐成", "badge": "主号", "dataUrl": "data/main.json", "count": 118, "updatedAt": "2026-12-30 12:17", "hash": "0c5abadf53"}, {"id": "alt", "account": "天机奇谈", "tabLabel": "天机奇谈", "badge": "小号", "dataUrl": "data/alt.json", "count": 17, "updatedAt": "2026-12-30 12:17", "hash": "8124972a2c"}];
 const SOURCE_MAP = Object.fromEntries(SOURCES.map(s => [s.id, s]));
 const READ_KEY = "jinjianchen_read_ids_v1", STAR_KEY = "jinjianchen_star_ids_v1", LAST_KEY = "jinjianchen_last_id_v1";
 const LAST_MAP_KEY = "jinjianchen_last_id_map_v1", ACTIVE_SOURCE_KEY = "jinjianchen_active_source_v1";
@@ -387,7 +394,7 @@ function renderTOC(resetTocScroll) {
     const star = starSet.has(a.id) ? '<span class="star-badge">★</span>' : "";
     const srcMeta = SOURCE_MAP[a.sourceId] || SOURCE_MAP[activeSourceId];
     const sourcePill = crossSearch
-      ? `<span class="toc-source-pill ${a.sourceId === "alt" ? "alt" : "main"}">${escapeHtml(srcMeta.badge)}</span>`
+      ? `<span class="toc-source-pill ${a.sourceId === "alt" ? "is-alt" : "is-main"}">${escapeHtml(srcMeta.badge)}</span>`
       : "";
     htmlOut += `<div class="toc-item ${active} ${read}" data-id="${escapeHtml(a.id)}">
       <div class="toc-title"><span class="toc-title-text">${escapeHtml(a.title)}</span>${star}</div>
@@ -410,7 +417,7 @@ function openArticle(id) {
   localStorage.setItem(READ_KEY, JSON.stringify([...readSet]));
   updateStarBtn();
   const srcMeta = SOURCE_MAP[a.sourceId] || SOURCE_MAP[activeSourceId];
-  const badgeCls = a.sourceId === "alt" ? "alt" : "main";
+  const badgeCls = a.sourceId === "alt" ? "is-alt" : "is-main";
   document.getElementById("articleContainer").innerHTML = `
     <h1 class="article-title">${escapeHtml(a.title)}</h1>
     <div class="article-meta">
