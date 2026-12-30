@@ -29,6 +29,7 @@ on:
       - main
     paths:
       - 'index.html'
+      - 'data/**'
 
 permissions:
   contents: write
@@ -69,8 +70,8 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add jinjianchen_cache.json index.html
-          if git diff --staged --quiet -- index.html; then
+          git add jinjianchen_cache.json tianjiqitan_cache.json index.html data/
+          if git diff --staged --quiet -- index.html data/; then
             echo "page_changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "page_changed=true" >> "$GITHUB_OUTPUT"
@@ -89,6 +90,7 @@ jobs:
         run: |
           mkdir -p _site
           cp index.html _site/index.html
+          cp -r data _site/data
 
       - name: Setup Pages
         if: github.event_name == 'push' || steps.commit.outputs.page_changed == 'true' || inputs.force_deploy == true || inputs.force_deploy == 'true'
