@@ -5,7 +5,8 @@
 优化内容：
   1. 彻底清理微信嵌套段落、空段落(&nbsp;/零宽空格)与多余连续空行，消除大段留白（对已有缓存立刻生效，无需重抓）
   2. 手机端顶部工具栏精简合并主题切换按钮，解决右侧「夜间」溢出和标题顶部裁切问题
-  3. 仅展示有完整正文的文章，支持按月分组、星标收藏、宋体/黑体、字号调节与阅读进度条
+  3. 仅展示有完整正文的文章，支持按月分组、星标收藏、宋体/黑体、字号调节、全文搜索与阅读进度条
+  4. 识别微信私密文章（private SPA 页）并支持增量合集同步与无变化跳过重写，减少无效请求与空提交
 """
 
 import datetime
@@ -34,9 +35,12 @@ ALBUMS = [
 
 ALBUM_PAGE_DELAY = (0.8, 1.6)
 ARTICLE_FETCH_DELAY = (2.0, 4.2)
+MAX_EMPTY_RETRIES = 2
 
 _env_max = os.environ.get("MAX_ARTICLES_PER_RUN", "30").strip()
 MAX_ARTICLES_PER_RUN = int(_env_max) if _env_max.isdigit() and int(_env_max) > 0 else None
+FULL_SYNC = os.environ.get("FULL_SYNC", "").strip().lower() in ("1", "true", "yes")
+RECHECK_UNAVAILABLE = os.environ.get("RECHECK_UNAVAILABLE", "").strip().lower() in ("1", "true", "yes")
 
 HEADERS = {
     "User-Agent": (
@@ -109,14 +113,16 @@ def clean_reading_html(raw_html: str) -> str:
     return s.strip()
 
 
-def fetch_album_index(album: dict) -> list:
+def fetch_album_index(album: dict, known_ids: set = None, full_sync: bool = False) -> list:
     articles = []
     seen_keys = set()
+    known_ids = known_ids or set()
     begin_msgid = ""
     begin_itemidx = ""
     page = 1
 
-    print(f"\n[1/3] 正在同步合集「{album['name']}」目录...", flush=True)
+    mode_label = "全量" if (full_sync or not known_ids) else "增量"
+    print(f"\n[1/3] 正在{mode_label}同步合集「{album['name']}」目录...", flush=True)
     while True:
         params = {
             "action": "getalbum",
@@ -146,6 +152,7 @@ def fetch_album_index(album: dict) -> list:
             break
 
         added = 0
+        new_in_cache = 0
         for item in items:
             msgid = str(item.get("msgid", ""))
             itemidx = str(item.get("itemidx", "1"))
@@ -153,6 +160,8 @@ def fetch_album_index(album: dict) -> list:
             if not key or key in seen_keys:
                 continue
             seen_keys.add(key)
+            if key not in known_ids:
+                new_in_cache += 1
             art_url = html.unescape(item.get("url", "")).replace("http://", "https://", 1)
             articles.append(
                 {
@@ -168,7 +177,14 @@ def fetch_album_index(album: dict) -> list:
             )
             added += 1
 
-        print(f"  已加载第 {page} 页，累计目录 {len(articles)} 篇（本页新增 {added} 篇）", flush=True)
+        print(
+            f"  已加载第 {page} 页，累计读取 {len(articles)} 篇（本页 {added} 篇，其中未缓存 {new_in_cache} 篇）",
+            flush=True,
+        )
+
+        if not full_sync and known_ids and new_in_cache == 0:
+            print("  本页文章均已存在于缓存，增量同步提前结束。", flush=True)
+            break
 
         continue_flag = str(resp.get("continue_flag", "0"))
         if continue_flag != "1" or added == 0:
@@ -342,8 +358,16 @@ def fetch_article_body(url: str):
     if any(k in page_html for k in captcha_markers):
         return "captcha", "", ""
 
+    private_markers = (
+        "assets/private.", "assets/private-legacy.",
+        "该内容已被作者设为私密", "此内容仅自己可见",
+    )
+    if any(k in page_html for k in private_markers):
+        return "private", "", ""
+
     deleted_markers = (
-        "该内容已被发布者删除", "此内容因违规无法查看", "此内容暂时无法查看",
+        "该内容已被发布者删除", "此内容已被作者删除", "该文章已被删除",
+        "此内容因违规无法查看", "此内容暂时无法查看",
         "已停止访问该网页", "该内容因涉嫌违反", "此内容发送失败无法查看"
     )
     if any(k in page_html for k in deleted_markers):
@@ -375,12 +399,21 @@ def load_cache() -> dict:
     return {"account": ACCOUNT_NAME, "articles": {}}
 
 
-def save_cache(cache: dict):
+def save_cache(cache: dict) -> bool:
+    serialized = json.dumps(cache, ensure_ascii=False, indent=2)
+    if os.path.exists(CACHE_FILE):
+        try:
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                if f.read() == serialized:
+                    return False
+        except Exception:
+            pass
     with open(CACHE_FILE, "w", encoding="utf-8") as f:
-        json.dump(cache, f, ensure_ascii=False, indent=2)
+        f.write(serialized)
+    return True
 
 
-def generate_reader_html(cache: dict):
+def generate_reader_html(cache: dict) -> bool:
     valid_articles = [
         a for a in cache["articles"].values()
         if a.get("status") == "ok" and (a.get("content_html") or "").strip()
@@ -398,16 +431,14 @@ def generate_reader_html(cache: dict):
             "url": a.get("url", ""),
             # 渲染前实时清洗已有缓存中的嵌套空段落和多余空行
             "html": clean_reading_html(a.get("content_html", "")),
-            "snippet": (a.get("plain_text", "")[:220].replace("\n", " ")),
         }
         for a in valid_articles
     ]
 
     json_data = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
-    bj_tz = datetime.timezone(datetime.timedelta(hours=8))
-    generated_at = datetime.datetime.now(bj_tz).strftime("%Y-%m-%d %H:%M")
 
-    html_doc = f"""<!DOCTYPE html>
+    def render_doc(generated_at: str) -> str:
+        return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -592,12 +623,37 @@ function toggleSidebar(forceClose) {{
   if (forceClose === true) {{ sb.classList.add("collapsed"); bd.classList.remove("show"); }}
   else {{ sb.classList.toggle("collapsed"); if (window.innerWidth <= 768) bd.classList.toggle("show", !sb.classList.contains("collapsed")); }}
 }}
+function decodeBasicEntities(s) {{
+  return s
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;|&#x0*27;/gi, "'");
+}}
+function getSearchText(a) {{
+  if (a._searchText === undefined) {{
+    const bodyText = decodeBasicEntities((a.html || "").replace(/<[^>]+>/g, " "));
+    a._searchText = (a.title + " " + a.date + " " + bodyText).toLowerCase();
+  }}
+  return a._searchText;
+}}
+function updateStarBtn() {{
+  const starBtn = document.getElementById("starBtn");
+  const isStarred = !!(currentId && starSet.has(currentId));
+  starBtn.textContent = isStarred ? "★ 已收藏" : "☆ 收藏";
+  starBtn.classList.toggle("starred", isStarred);
+}}
 function applyFilter() {{
-  const q = searchQuery.trim().toLowerCase();
+  const terms = searchQuery.trim().toLowerCase().split(/\\s+/).filter(Boolean);
   filteredList = ARTICLES.filter(a => {{
     if (filterMode === "unread" && readSet.has(a.id)) return false;
     if (filterMode === "starred" && !starSet.has(a.id)) return false;
-    if (q && !(a.title + " " + a.snippet + " " + a.date).toLowerCase().includes(q)) return false;
+    if (terms.length) {{
+      const text = getSearchText(a);
+      if (!terms.every(t => text.includes(t))) return false;
+    }}
     return true;
   }});
   filteredList.sort((a, b) => sortDesc ? (b.ts - a.ts) : (a.ts - b.ts));
@@ -607,18 +663,20 @@ function renderTOC() {{
   const validRead = [...readSet].filter(id => ARTICLES.some(a => a.id === id)).length;
   document.getElementById("readCounter").textContent = `已读 ${{validRead}} / ${{ARTICLES.length}}`;
   const box = document.getElementById("tocList");
+  const prevScroll = box.scrollTop;
   if (!filteredList.length) {{ box.innerHTML = '<div style="padding:18px;color:var(--muted);font-size:13px;">没有匹配的文章</div>'; return; }}
   let lastMonth = "", htmlOut = "";
   filteredList.forEach(a => {{
     if (a.month !== lastMonth) {{ lastMonth = a.month; htmlOut += `<div class="month-header">${{escapeHtml(a.month)}}</div>`; }}
     const active = a.id === currentId ? "active" : "", read = readSet.has(a.id) ? "read" : "";
     const star = starSet.has(a.id) ? '<span class="star-badge">★</span>' : "";
-    htmlOut += `<div class="toc-item ${{active}} ${{read}}" data-id="${{a.id}}">
+    htmlOut += `<div class="toc-item ${{active}} ${{read}}" data-id="${{escapeHtml(a.id)}}">
       <div class="toc-title"><span class="toc-title-text">${{escapeHtml(a.title)}}</span>${{star}}</div>
-      <div class="toc-sub"><span>${{(a.date || "未知日期").slice(0, 10)}}</span><span>${{escapeHtml(a.album)}}</span></div>
+      <div class="toc-sub"><span>${{escapeHtml((a.date || "未知日期").slice(0, 10))}}</span><span>${{escapeHtml(a.album)}}</span></div>
     </div>`;
   }});
   box.innerHTML = htmlOut;
+  box.scrollTop = prevScroll;
   box.querySelectorAll(".toc-item").forEach(el => el.addEventListener("click", () => {{
     openArticle(el.dataset.id); if (window.innerWidth <= 768) toggleSidebar(true);
   }}));
@@ -626,11 +684,10 @@ function renderTOC() {{
 function openArticle(id) {{
   const a = ARTICLES.find(x => x.id === id); if (!a) return;
   currentId = id; localStorage.setItem(LAST_KEY, id); readSet.add(id); localStorage.setItem(READ_KEY, JSON.stringify([...readSet]));
-  const starBtn = document.getElementById("starBtn"), isStarred = starSet.has(id);
-  starBtn.textContent = isStarred ? "★ 已收藏" : "☆ 收藏"; starBtn.classList.toggle("starred", isStarred);
+  updateStarBtn();
   document.getElementById("articleContainer").innerHTML = `
     <h1 class="article-title">${{escapeHtml(a.title)}}</h1>
-    <div class="article-meta"><span>公众号：{html.escape(ACCOUNT_NAME)}</span><span>合集：${{escapeHtml(a.album)}}</span><span>发布时间：${{a.date || "未知"}}</span><a href="${{a.url}}" target="_blank" rel="noopener">微信原文 ↗</a></div>
+    <div class="article-meta"><span>公众号：{html.escape(ACCOUNT_NAME)}</span><span>合集：${{escapeHtml(a.album)}}</span><span>发布时间：${{escapeHtml(a.date || "未知")}}</span><a href="${{escapeHtml(a.url)}}" target="_blank" rel="noopener">微信原文 ↗</a></div>
     <div class="article-body">${{a.html}}</div>
     <div class="nav-footer"><button class="btn" onclick="stepArticle(-1)">← 上一篇</button><button class="btn" onclick="stepArticle(1)">下一篇 →</button></div>`;
   document.getElementById("readerScroll").scrollTop = 0; document.getElementById("readProgress").style.width = "0%"; renderTOC();
@@ -643,7 +700,7 @@ document.querySelectorAll(".chip[data-filter]").forEach(btn => btn.addEventListe
 document.getElementById("sortBtn").addEventListener("click", e => {{ sortDesc = !sortDesc; e.target.textContent = sortDesc ? "最新 ↓" : "最早 ↑"; applyFilter(); }});
 document.getElementById("toggleSidebarBtn").addEventListener("click", () => toggleSidebar());
 document.getElementById("backdrop").addEventListener("click", () => toggleSidebar(true));
-document.getElementById("starBtn").addEventListener("click", () => {{ if (!currentId) return; if (starSet.has(currentId)) starSet.delete(currentId); else starSet.add(currentId); localStorage.setItem(STAR_KEY, JSON.stringify([...starSet])); openArticle(currentId); }});
+document.getElementById("starBtn").addEventListener("click", () => {{ if (!currentId) return; if (starSet.has(currentId)) starSet.delete(currentId); else starSet.add(currentId); localStorage.setItem(STAR_KEY, JSON.stringify([...starSet])); updateStarBtn(); applyFilter(); }});
 document.getElementById("fontFamilyBtn").addEventListener("click", e => {{ isSerif = !isSerif; localStorage.setItem(FAMILY_KEY, isSerif ? "serif" : "sans"); document.body.setAttribute("data-font", isSerif ? "serif" : "sans"); e.target.textContent = isSerif ? "黑体" : "宋体"; }});
 document.getElementById("fontDec").addEventListener("click", () => {{ fontSize = Math.max(14, fontSize - 1); localStorage.setItem(FONT_KEY, String(fontSize)); document.documentElement.style.setProperty("--font-size", fontSize + "px"); }});
 document.getElementById("fontInc").addEventListener("click", () => {{ fontSize = Math.min(24, fontSize + 1); localStorage.setItem(FONT_KEY, String(fontSize)); document.documentElement.style.setProperty("--font-size", fontSize + "px"); }});
@@ -654,10 +711,49 @@ applyFilter(); if (currentId) openArticle(currentId);
 </script>
 </body>
 </html>"""
+
+    existing_html = ""
+    prev_generated_at = ""
+    if os.path.exists(OUTPUT_HTML):
+        try:
+            with open(OUTPUT_HTML, "r", encoding="utf-8") as f:
+                existing_html = f.read()
+            m_ts = re.search(r"更新于 (\d{4}-\d{2}-\d{2} \d{2}:\d{2})</div>", existing_html)
+            if m_ts:
+                prev_generated_at = m_ts.group(1)
+        except Exception:
+            pass
+
+    if existing_html and prev_generated_at and render_doc(prev_generated_at) == existing_html:
+        print(f"\n[3/3] {OUTPUT_HTML} 内容无变化（共 {len(payload)} 篇），跳过重写。", flush=True)
+        return False
+
+    bj_tz = datetime.timezone(datetime.timedelta(hours=8))
+    generated_at = datetime.datetime.now(bj_tz).strftime("%Y-%m-%d %H:%M")
+    html_doc = render_doc(generated_at)
     with open(OUTPUT_HTML, "w", encoding="utf-8") as f:
         f.write(html_doc)
     skipped = len(cache["articles"]) - len(payload)
-    print(f"\n[3/3] 已生成 {OUTPUT_HTML}：共收录 {len(payload)} 篇有正文文章（已自动过滤 {skipped} 篇已删/无正文条目）", flush=True)
+    print(f"\n[3/3] 已生成 {OUTPUT_HTML}：共收录 {len(payload)} 篇有正文文章（已自动过滤 {skipped} 篇已删/私密/无正文条目）", flush=True)
+    return True
+
+
+def should_fetch_article(art: dict) -> bool:
+    st = art.get("status")
+    if st in ("ok", "deleted", "paid"):
+        return False
+    if st == "private":
+        return RECHECK_UNAVAILABLE
+    if st == "empty":
+        if RECHECK_UNAVAILABLE:
+            return True
+        # 历史缓存中无 fail_count 的旧 empty 条目多为微信私密页，默认视为已探测完毕
+        return int(art.get("fail_count", MAX_EMPTY_RETRIES)) < MAX_EMPTY_RETRIES
+    if st and st != "pending":
+        if RECHECK_UNAVAILABLE:
+            return True
+        return int(art.get("fail_count", 0)) < MAX_EMPTY_RETRIES + 1
+    return True
 
 
 def main():
@@ -666,13 +762,14 @@ def main():
 
     new_in_index = 0
     for album in ALBUMS:
-        items = fetch_album_index(album)
+        items = fetch_album_index(album, known_ids=set(art_map.keys()), full_sync=FULL_SYNC)
         for item in items:
             aid = item["id"]
             if aid not in art_map:
                 item["status"] = "pending"
                 item["content_html"] = ""
                 item["plain_text"] = ""
+                item["fail_count"] = 0
                 art_map[aid] = item
                 new_in_index += 1
             else:
@@ -683,12 +780,12 @@ def main():
     ok_before = sum(1 for a in art_map.values() if a.get("status") == "ok")
     print(f"目录同步完成：缓存共 {len(art_map)} 篇（已抓正文 {ok_before} 篇，本次新增目录 {new_in_index} 篇）。", flush=True)
 
-    pending = [a for a in art_map.values() if a.get("status") not in ("ok", "deleted", "paid")]
+    pending = [a for a in art_map.values() if should_fetch_article(a)]
     pending.sort(key=lambda x: x.get("create_time", 0), reverse=True)
     if MAX_ARTICLES_PER_RUN is not None:
         pending = pending[:MAX_ARTICLES_PER_RUN]
 
-    print(f"\n[2/3] 本轮待抓取正文：{len(pending)} 篇（已成功或已确认删除的自动跳过）", flush=True)
+    print(f"\n[2/3] 本轮待抓取正文：{len(pending)} 篇（已成功、已删除、付费及私密/多次空内容条目自动跳过）", flush=True)
     fetched_now = 0
     for idx, art in enumerate(pending, 1):
         print(f"  ({idx}/{len(pending)}) {art['date']} | {art['title']}", flush=True)
@@ -701,9 +798,14 @@ def main():
         art["content_html"] = content_html
         art["plain_text"] = plain_text
         if status == "ok":
+            art.pop("fail_count", None)
             fetched_now += 1
+        elif status in ("deleted", "paid", "private"):
+            art.pop("fail_count", None)
+            print(f"     -> 状态：{status}（已标记跳过，不再重复抓取）", flush=True)
         else:
-            print(f"     -> 状态：{status}（不会录入阅读目录）", flush=True)
+            art["fail_count"] = int(art.get("fail_count", 0)) + 1
+            print(f"     -> 状态：{status}（累计失败 {art['fail_count']} 次，不会录入阅读目录）", flush=True)
 
         if idx % 5 == 0:
             save_cache(cache)
